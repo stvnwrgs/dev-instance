@@ -213,6 +213,84 @@ stop_instance() {
     eval "$DEV_INSTANCE_STOP_COMMAND"
 }
 
+setup_auto_shutdown() {
+    echo "Setting up automatic shutdown..."
+    
+    # Check if SSH User is set
+    if [ -z "$DEV_INSTANCE_SSH_USER" ]; then
+        echo "Error: DEV_INSTANCE_SSH_USER env var is not set. Please check your .envrc"
+        return 1
+    fi
+    
+    # Default shutdown time: 8 hours after boot (configurable via DEV_INSTANCE_SHUTDOWN_DELAY)
+    local shutdown_delay="${DEV_INSTANCE_SHUTDOWN_DELAY:-8h}"
+    
+    # Create temporary files for systemd service and timer
+    local service_file
+    local timer_file
+    service_file=$(mktemp)
+    timer_file=$(mktemp)
+    
+    # Create systemd service file
+    cat > "$service_file" << 'EOF'
+[Unit]
+Description=Automatic shutdown of dev instance
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/shutdown -h now
+EOF
+
+    # Create systemd timer file
+    cat > "$timer_file" << EOF
+[Unit]
+Description=Automatic shutdown timer for dev instance
+Requires=dev-instance-shutdown.service
+
+[Timer]
+OnBootSec=${shutdown_delay}
+OnUnitActiveSec=
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    # Transfer files to remote instance
+    echo "Transferring systemd files to remote instance..."
+    scp "$service_file" "$DEV_INSTANCE_NAME:/tmp/dev-instance-shutdown.service" >/dev/null 2>&1
+    scp "$timer_file" "$DEV_INSTANCE_NAME:/tmp/dev-instance-shutdown.timer" >/dev/null 2>&1
+    
+    # Clean up local temp files
+    rm -f "$service_file" "$timer_file"
+    
+    # Check if service already exists and is enabled
+    if ssh "$DEV_INSTANCE_NAME" "systemctl is-enabled dev-instance-shutdown.timer >/dev/null 2>&1"; then
+        echo "Automatic shutdown timer is already enabled"
+        return 0
+    fi
+    
+    # Install and enable the service and timer on remote
+    echo "Installing and enabling automatic shutdown timer..."
+    ssh "$DEV_INSTANCE_NAME" "sudo mv /tmp/dev-instance-shutdown.service /etc/systemd/system/ && \
+                               sudo mv /tmp/dev-instance-shutdown.timer /etc/systemd/system/ && \
+                               sudo systemctl daemon-reload && \
+                               sudo systemctl enable dev-instance-shutdown.timer && \
+                               sudo systemctl start dev-instance-shutdown.timer"
+    
+    if [ $? -eq 0 ]; then
+        echo "Automatic shutdown timer enabled (will shutdown after ${shutdown_delay} from boot)"
+        
+        # Show timer status
+        echo "Timer status:"
+        ssh "$DEV_INSTANCE_NAME" "systemctl status dev-instance-shutdown.timer --no-pager -l" 2>/dev/null || true
+    else
+        echo "Warning: Failed to enable automatic shutdown timer"
+        return 1
+    fi
+}
+
 main() {
     
     local command=$1
@@ -232,6 +310,11 @@ main() {
             
             update_ssh_config "$DEV_INSTANCE_NAME" "$ip"
             echo "Updated SSH config for $DEV_INSTANCE_NAME"
+            
+            # Wait a moment for SSH to be fully ready
+            sleep 2
+            
+            setup_auto_shutdown
             
             sync_path "$path_arg"
             
