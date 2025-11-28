@@ -1,0 +1,251 @@
+#!/bin/bash
+
+update_ssh_config() {
+    local host="$1"
+    local ip="$2"
+    local ssh_config="$HOME/.ssh/config"
+    local tmp_config
+    tmp_config=$(mktemp)
+
+    # Ensure config exists
+    touch "$ssh_config"
+
+    # Remove existing block for this host
+    awk -v host="$host" '
+    $1 == "Host" {
+        if ($2 == host) {
+            in_block = 1
+        } else {
+            in_block = 0
+        }
+    }
+    in_block { next }
+    { print }
+    ' "$ssh_config" > "$tmp_config"
+
+    # Append new block
+    if [ -s "$tmp_config" ]; then
+        CONTENT=$(cat "$tmp_config")
+        echo "$CONTENT" > "$ssh_config"
+        echo "" >> "$ssh_config"
+    else
+        : > "$ssh_config"
+    fi
+
+    {
+        echo "Host $host"
+        echo "    HostName $ip"
+        echo "    User $DEV_INSTANCE_SSH_USER"
+        echo "    ForwardAgent yes"
+        echo "    IdentityFile ~/.ssh/google_compute_engine"
+        echo "    StrictHostKeyChecking no"
+        echo "    UserKnownHostsFile /dev/null"
+    } >> "$ssh_config"
+
+    rm "$tmp_config"
+}
+
+start_instance() {
+    echo "Starting instance..."
+    eval "$DEV_INSTANCE_START_COMMAND"
+}
+
+get_instance_ip() {
+    echo "Getting IP..." >&2
+    # Retry a few times as IP might not be available immediately
+    for i in {1..5}; do
+        INSTANCE_IP=$(eval "$DEV_INSTANCE_IP_COMMAND")
+        if [ -n "$INSTANCE_IP" ]; then
+            echo "$INSTANCE_IP"
+            return 0
+        fi
+        echo "Waiting for IP..." >&2
+        sleep 2
+    done
+    return 1
+}
+
+sync_path() {
+    local local_path="$1"
+    
+    if [ -z "$local_path" ]; then
+        return 0
+    fi
+
+    # Normalize path
+    local abs_local_path
+    abs_local_path=$(realpath "$local_path")
+    # Remove trailing slash if present
+    abs_local_path=${abs_local_path%/}
+    
+    local home_dir
+    home_dir=$(realpath "$HOME")
+    
+    if [[ "$abs_local_path" == "$home_dir"* ]]; then
+        # Get path relative to home
+        local rel_path=${abs_local_path#$home_dir/}
+        # Remote path mirrors local structure relative to home
+        # We use a relative path (no leading ~/) so it works with ssh mkdir and rsync relative to home
+        local remote_path="$rel_path"
+        
+        # Check if SSH User is set
+        if [ -z "$DEV_INSTANCE_SSH_USER" ]; then
+             echo "Error: DEV_INSTANCE_SSH_USER env var is not set. Please check your .envrc"
+             return 1
+        fi
+        
+        # Construct absolute remote path
+        local abs_remote_path="/home/$DEV_INSTANCE_SSH_USER/$rel_path"
+        
+        echo "Syncing $abs_local_path to $DEV_INSTANCE_NAME:$abs_remote_path"
+        
+        # Ensure remote directory exists
+        ssh "$DEV_INSTANCE_NAME" "mkdir -p \$(dirname \"$abs_remote_path\")"
+        
+        # Check if local path is a git repository
+        if git -C "$abs_local_path" rev-parse --git-dir >/dev/null 2>&1; then
+            echo "Detected git repository"
+            
+            # Check if git has a remote
+            local remote_url
+            remote_url=$(git -C "$abs_local_path" remote get-url origin 2>/dev/null)
+            
+            if [ -n "$remote_url" ]; then
+                echo "Found git remote: $remote_url"
+                
+                # Check if .git folder exists on remote
+                if ! ssh "$DEV_INSTANCE_NAME" "test -d \"$abs_remote_path/.git\"" 2>/dev/null; then
+                    echo "No git repository on remote, cloning..."
+                    # Get the directory name for cloning
+                    local dir_name
+                    dir_name=$(basename "$abs_remote_path")
+                    local parent_dir
+                    parent_dir=$(dirname "$abs_remote_path")
+                    
+                    # Clone into the parent directory
+                    ssh "$DEV_INSTANCE_NAME" "cd \"$parent_dir\" && git clone \"$remote_url\" \"$dir_name\""
+                else
+                    echo "Git repository already exists on remote"
+                fi
+                
+                # Fetch all remotes
+                echo "Fetching all remotes..."
+                ssh "$DEV_INSTANCE_NAME" "cd \"$abs_remote_path\" && git fetch --all"
+                
+                # Get current branch from local
+                local current_branch
+                current_branch=$(git -C "$abs_local_path" branch --show-current 2>/dev/null)
+                
+                if [ -n "$current_branch" ]; then
+                    # Check if there are uncommitted changes on remote
+                    local has_changes
+                    has_changes=$(ssh "$DEV_INSTANCE_NAME" "cd \"$abs_remote_path\" && git status --porcelain 2>/dev/null | wc -l | tr -d ' '")
+                    
+                    # If no uncommitted changes, checkout the branch
+                    if [ "$has_changes" -eq 0 ]; then
+                        echo "No changes on remote, checking out branch: $current_branch"
+                        ssh "$DEV_INSTANCE_NAME" "cd \"$abs_remote_path\" && git checkout \"$current_branch\" 2>/dev/null || git checkout -b \"$current_branch\""
+                    else
+                        echo "Remote has uncommitted changes, skipping branch checkout"
+                    fi
+                fi
+            else
+                echo "Git repository has no remote, skipping git operations"
+            fi
+        fi
+        
+        # Sync via rsync (excluding .git)
+        echo "Syncing files via rsync..."
+        rsync -avz -e "ssh" --exclude '.git' "$abs_local_path" "$DEV_INSTANCE_NAME:$(dirname "$abs_remote_path")/"
+    else
+        echo "Error: Path must be under home directory"
+        return 1
+    fi
+}
+
+start_ide() {
+    local local_path="$1"
+    
+    if [ -z "$local_path" ]; then
+        echo "No path provided, starting IDE without path..."
+        eval "$DEV_INSTANCE_REMOTE_IDE_COMMAND"
+        return
+    fi
+
+    # Normalize path to get remote path
+    local abs_local_path
+    abs_local_path=$(realpath "$local_path")
+    # Remove trailing slash if present
+    abs_local_path=${abs_local_path%/}
+    
+    local home_dir
+    home_dir=$(realpath "$HOME")
+    
+    if [[ "$abs_local_path" == "$home_dir"* ]]; then
+        # Get path relative to home
+        local rel_path=${abs_local_path#$home_dir/}
+        
+        # Check if SSH User is set
+        if [ -z "$DEV_INSTANCE_SSH_USER" ]; then
+             echo "Error: DEV_INSTANCE_SSH_USER env var is not set. Please check your .envrc"
+             return 1
+        fi
+
+        # Construct absolute remote path using the SSH user
+        local abs_remote_path="/home/$DEV_INSTANCE_SSH_USER/$rel_path"
+        
+        echo "Starting IDE with remote path: $abs_remote_path"
+        
+        # Ensure remote directory exists
+        ssh "$DEV_INSTANCE_NAME" "mkdir -p \"$abs_remote_path\""
+        
+        # Construct the command with the remote path
+        local ide_cmd="${DEV_INSTANCE_REMOTE_IDE_COMMAND} \"$abs_remote_path\""
+        eval "$ide_cmd"
+    else
+        echo "Error: Path must be under home directory"
+        return 1
+    fi
+}
+
+stop_instance() {
+    echo "Stopping instance..."
+    eval "$DEV_INSTANCE_STOP_COMMAND"
+}
+
+main() {
+    
+    local command=$1
+    local path_arg=$2
+
+    case "$command" in
+        start)
+            start_instance
+            
+            local ip
+            ip=$(get_instance_ip)
+            if [ -z "$ip" ]; then
+                echo "Error: Could not get instance IP"
+                exit 1
+            fi
+            echo "Instance IP: $ip"
+            
+            update_ssh_config "$DEV_INSTANCE_NAME" "$ip"
+            echo "Updated SSH config for $DEV_INSTANCE_NAME"
+            
+            sync_path "$path_arg"
+            
+            start_ide "$path_arg"
+            ;;
+        stop)
+            stop_instance
+            ;;
+        *)
+            echo "Usage: $0 {start|stop} [path]"
+            exit 1
+            ;;
+    esac
+}
+
+# Run main
+main "$@"
